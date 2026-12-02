@@ -129,7 +129,7 @@ class ObjectiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/'run'
             subprocess.run([sys.executable,str(Path(__file__).with_name('run_optimization.py')),
-                '--num-curves-range','1','2','--k-range','2','3','--closest-range','1','2',
+                '--archive-custom-data','--num-curves-range','1','2','--k-range','2','3','--closest-range','1','2',
                 '--initial-points','2','--iterations','1','--max-origins-per-curve','2',
                 '--test-curves-per-family','1','--smoothing','none','--output-dir',str(out)],
                 check=True,capture_output=True,text=True)

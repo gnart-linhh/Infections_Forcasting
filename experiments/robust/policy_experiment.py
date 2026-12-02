@@ -90,7 +90,8 @@ def point_quantiles(records,point,config):
             draws=rng.negative_binomial(size,size/(size+value+1),size=config['uncertainty']['draws'])
             q=np.quantile(draws,QUANTILES);q=value+q-q[3]
         quantiles.append(q)
-    return np.asarray(quantiles)
+    from experiments.forecasting.uncertainty import project_count_quantiles
+    return project_count_quantiles(np.asarray(quantiles))
 
 
 def predict_records(records,policy,rho,config):

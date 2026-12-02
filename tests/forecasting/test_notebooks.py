@@ -101,7 +101,7 @@ class NotebookRunnerTests(unittest.TestCase):
                     Path=Path, argparse=argparse, SEEDS=[0,1,2], WINDOW_FILTER=WINDOW_FILTER,
                     LIBRARIES=['rollercoaster','wiggle','seasonal','mixed'],
                     run=no_forecast, worker=no_forecast, smoa_worker=no_forecast)
-                with patch.object(sys, 'argv', [str(path), '--execute-notebook']), patch('notebooks.execute_notebook') as execute:
+                with patch.dict('os.environ',{'SMOA_ARCHIVED_CUSTOM_DATA':'0'}), patch.object(sys, 'argv', [str(path), '--archive-custom-data', '--execute-notebook']), patch('notebooks.execute_notebook') as execute:
                     exec(compile(ast.Module(body=[entry], type_ignores=[]), str(path), 'exec'), namespace)
                     execute.assert_called_once_with(path.with_suffix('.ipynb'), working_dir=ROOT, timeout=600)
 

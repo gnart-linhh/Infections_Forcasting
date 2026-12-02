@@ -145,4 +145,51 @@ class CorrectionTests(unittest.TestCase):
         row=result.set_index('model').loc['median_correction']
         self.assertEqual(row.mae_delta_vs_original,4.);self.assertEqual(row.lower,1.);self.assertEqual(row.upper,10.)
 
+class FinalAuditTests(unittest.TestCase):
+    def test_evaluation_dataset_keys_and_common_missing_samples(self):
+        rows=[]
+        for dataset,truth in [('a',10.),('b',100.)]:
+            for case in ['same','missing']:
+                for model,offset in [('base',2.),('candidate',1.)]:
+                    if dataset=='a' and case=='missing' and model=='candidate':continue
+                    rows.append(dict(dataset=dataset,case_id=case,horizon=1,model=model,prediction=truth+offset,actual=truth,region='r',forecast_origin='x'))
+        frame=pd.DataFrame(rows)
+        result=paired_metrics(frame,group_by=(),models=['base','candidate'],baseline_model='base').set_index('model')
+        self.assertEqual(result.loc['candidate','n'],3);self.assertEqual(result.loc['base','excluded_n'],1)
+        self.assertEqual(result.loc['candidate','relative_mae_improvement'],.5)
+        bootstrap=cluster_comparisons(frame,draws=100,baseline_model='base').query('model=="candidate"')
+        self.assertTrue(bootstrap.mae_delta_vs_original.eq(-1).all())
+        with self.assertRaises(ValueError):paired_metrics(pd.concat([frame,frame.iloc[:1]]),models=['base','candidate'],baseline_model='base')
+
+    def test_count_quantile_projection_and_boundary_sampling(self):
+        from experiments.forecasting.uncertainty import project_count_quantiles
+        from experiments.robust.evaluation import interval_metrics
+        from experiments.robust.policy_experiment import point_quantiles
+        q=np.array([[-3.,-1.,0.,.1,2.,3.,5.]])
+        projected=project_count_quantiles(q)
+        np.testing.assert_array_equal(projected,[[0.,0.,0.,.1,2.,3.,5.]])
+        self.assertEqual(interval_metrics([0.],projected)['coverage_95'],1.)
+        with self.assertRaises(ValueError):interval_metrics([0.],q)
+        with self.assertRaises(ValueError):project_count_quantiles([[1.,0.]])
+        frame=fixture().iloc[:4];cfg=load_config(ROOT/'configs/experiments.json')
+        quantiles=point_quantiles(frame,[0.,.001,1.,100.],cfg)
+        self.assertTrue((quantiles>=0).all());self.assertTrue((np.diff(quantiles,axis=1)>=0).all())
+        np.testing.assert_allclose(quantiles[:,3],[0.,.001,1.,100.])
+
+    def test_correction_issuance_is_identical_for_changed_real_futures(self):
+        from test_robust_pipeline import database
+        from experiments.robust.data import load_real_cases,load_real_outcomes,attach_outcomes
+        cfg=load_config(ROOT/'configs/experiments.json');results=[];scored=[]
+        with threadpool_limits(1),tempfile.TemporaryDirectory() as tmp:
+            train=fixture();median=MedianCorrection().fit(train);rank=RankPolicy().fit(train)
+            for index,future in enumerate([1.,1e9]):
+                path=Path(tmp)/f'{index}.sqlite';database(path,future)
+                local=copy.deepcopy(cfg);local['evaluation']['database']=str(path)
+                cases=load_real_cases(local);records,_=prepare_records(engine(),cases,local,point_only=True)
+                issued=issue(records,rank,median,0,local,uncertainty=True)
+                self.assertNotIn('actual',issued);results.append(issued)
+                scored.append(attach_outcomes(issued,load_real_outcomes(local,cases)))
+            pd.testing.assert_frame_equal(results[0],results[1],check_exact=True)
+            self.assertFalse(scored[0].actual.equals(scored[1].actual))
+
 if __name__=='__main__':unittest.main()

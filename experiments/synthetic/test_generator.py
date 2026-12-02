@@ -54,7 +54,7 @@ class GeneratorSourceTests(unittest.TestCase):
     def test_parallel_generation_and_partial_csv_resume_are_identical(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);first=root/'serial';second=root/'parallel'
-            command=[sys.executable,str(Path(__file__).with_name('generate_python.py')),'--num-curves','2']
+            command=[sys.executable,str(Path(__file__).with_name('generate_python.py')),'--archive-custom-data','--num-curves','2']
             subprocess.run([*command,'--workers','1','--output-dir',str(first)],check=True,capture_output=True,text=True)
             subprocess.run([*command,'--workers','2','--output-dir',str(second)],check=True,capture_output=True,text=True)
             expected=(first/'curves.csv').read_bytes()

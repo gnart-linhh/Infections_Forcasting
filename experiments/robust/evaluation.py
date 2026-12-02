@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 PROBABILITIES = np.array([.025, .1, .25, .5, .75, .9, .975])
-KEYS = ['case_id', 'horizon']
+KEYS = ['dataset', 'case_id', 'horizon']
 
 
 def point_metrics(actual, prediction):
@@ -17,10 +17,10 @@ def point_metrics(actual, prediction):
                 rmse=float(np.sqrt(np.mean(error**2))), bias=float(error.mean()))
 
 
-def interval_metrics(actual, quantiles):
+def interval_metrics(actual, quantiles, allow_negative=False):
     actual, q = np.asarray(actual, float), np.asarray(quantiles, float)
-    if q.shape != (len(actual), 7) or not len(actual) or not np.isfinite(q).all() or not np.isfinite(actual).all() or (np.diff(q, axis=1) < 0).any():
-        raise ValueError('Need seven ordered finite quantiles per observation')
+    if q.shape != (len(actual), 7) or not len(actual) or not np.isfinite(q).all() or not np.isfinite(actual).all() or (np.diff(q, axis=1) < 0).any() or (not allow_negative and (q<0).any()):
+        raise ValueError('Need seven ordered finite nonnegative count quantiles per observation')
     residual = actual[:, None]-q
     # Seven-quantile pinball representation of WIS, median weight 1/2.
     wis = 2*np.maximum(PROBABILITIES*residual, (PROBABILITIES-1)*residual).mean(axis=1)
@@ -50,8 +50,9 @@ def paired_metrics(predictions, group_by=('dataset',), models=None, baseline_mod
         valid = np.isfinite(pivot).all(axis=1) & (pivot >= 0).all(axis=1)
         pivot = pivot.loc[valid]
         if pivot.empty:
-            raise ValueError('No common finite four-model sample')
-        truth = block.drop_duplicates(KEYS).set_index(KEYS).actual.reindex(pivot.index)
+            raise ValueError('No common finite registered-model sample')
+        context=block.drop_duplicates(KEYS).set_index(KEYS).reindex(pivot.index)
+        truth = context.actual
         baseline = point_metrics(truth, pivot[baseline_model])['mae']
         for model in models:
             m = point_metrics(truth, pivot[model])
@@ -62,16 +63,20 @@ def paired_metrics(predictions, group_by=('dataset',), models=None, baseline_mod
                      p99_absolute_error=float(np.quantile(np.abs(error), .99)),
                      severe_underprediction=float(np.mean((truth > 0) & (pivot[model] < .5*truth))),
                      severe_overprediction=float(np.mean(pivot[model] > 2*np.maximum(truth, 1))),
-                     regions_or_curves=block.region.nunique(), origins=block[['region', 'forecast_origin']].drop_duplicates().shape[0])
+                     regions_or_curves=context.region.nunique(), origins=context[['region', 'forecast_origin']].drop_duplicates().shape[0])
             m.update(zip(group_by, key))
             output.append(m)
     return pd.DataFrame(output)
 
 
 def cluster_comparisons(predictions, seed=42, draws=500,baseline_model='M0'):
+    if predictions.duplicated(KEYS+['model']).any():raise ValueError('Duplicate prediction keys')
+    if predictions.groupby(KEYS).actual.nunique(dropna=False).gt(1).any():raise ValueError('Models have inconsistent observed outcomes')
     result = []
     for dataset, frame in predictions.groupby('dataset'):
-        pivot = frame.pivot(index=KEYS+['actual', 'region'], columns='model', values='prediction').dropna()
+        pivot = frame.pivot(index=KEYS+['actual', 'region'], columns='model', values='prediction').replace([np.inf,-np.inf],np.nan).dropna()
+        pivot=pivot.loc[(pivot>=0).all(axis=1)]
+        if pivot.empty:raise ValueError('No common finite registered-model sample')
         actual = pivot.index.get_level_values('actual').to_numpy()
         errors = pivot.sub(actual, axis=0).abs()
         sums = errors.groupby(level='region').sum()
@@ -87,7 +92,7 @@ def cluster_comparisons(predictions, seed=42, draws=500,baseline_model='M0'):
     return pd.DataFrame(result)
 
 
-def uncertainty_metrics(predictions, group_by=('dataset', 'model')):
+def uncertainty_metrics(predictions, group_by=('dataset', 'model'), allow_negative=False):
     columns = ['q025', 'q100', 'q250', 'q500', 'q750', 'q900', 'q975']
-    return pd.DataFrame([dict(zip(group_by, key), **interval_metrics(group.actual, group[columns]))
+    return pd.DataFrame([dict(zip(group_by, key), **interval_metrics(group.actual, group[columns],allow_negative=allow_negative))
                          for key, group in predictions.groupby(list(group_by))])

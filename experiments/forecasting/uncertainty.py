@@ -97,3 +97,16 @@ def coverage_rows(values,actual,probabilities=LONG_QUANTILES):
     values=np.asarray(values)
     return [dict(level=round(float(1-2*probabilities[i]),10),lower_probability=float(probabilities[i]),upper_probability=float(probabilities[-i-1]),lower=float(values[i]),upper=float(values[-i-1]),
                  covered=int(values[i]<actual<=values[-i-1])) for i in range(len(probabilities)//2)]
+
+
+def project_count_quantiles(quantiles):
+    """Quantiles of max(0, X): project legacy recentered NB to count support.
+
+    This preserves ordering and the median for nonnegative point forecasts.
+    It is a support repair, not target-outcome calibration. Legacy simulation
+    stays unchanged for historical reproduction.
+    """
+    q=np.asarray(quantiles,float)
+    if not np.isfinite(q).all() or (np.diff(q,axis=-1)<0).any():
+        raise ValueError('Need finite ordered quantiles')
+    return np.maximum(q,0.)

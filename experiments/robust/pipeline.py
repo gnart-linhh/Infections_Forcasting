@@ -24,7 +24,7 @@ from experiments.robust.tuning import generate_independent, synthetic_cases, sel
 from experiments.robust.evaluation import paired_metrics, cluster_comparisons, uncertainty_metrics
 from experiments.runtime import atomic_json, file_hash, acquire_run_lock
 
-EXPERIMENTS = ['validation', 'early', 'ablation', 'robustness', 'probabilistic', 'xai', 'all', 'library', 'policy', 'correction']
+EXPERIMENTS = ['validation', 'early', 'ablation', 'robustness', 'probabilistic', 'xai', 'all', 'library', 'policy', 'correction', 'audit']
 QCOLS = ['q025', 'q100', 'q250', 'q500', 'q750', 'q900', 'q975']
 
 
@@ -56,7 +56,7 @@ def forecast_cases(engine, cases, frozen, seed=42, draws=5000,point_only=False):
     Initial NB sizes and the original simulated median-recentring are retained.
     No fit_size(), COVID errors, vintage refresh, or online update is used.
     """
-    from experiments.forecasting.uncertainty import interval_quantiles, INITIAL_SIZES
+    from experiments.forecasting.uncertainty import interval_quantiles, INITIAL_SIZES, project_count_quantiles
     rows, matches = [], []
     for case in cases:
         values, diagnostic = engine.variants(case.history, frozen['temperature'], frozen['beta'])
@@ -74,6 +74,7 @@ def forecast_cases(engine, cases, frozen, seed=42, draws=5000,point_only=False):
                 q = np.full(7,np.nan) if point_only else interval_quantiles(float(value), INITIAL_SIZES[h-1],
                                        np.random.default_rng(np.random.SeedSequence([seed, key, h])),
                                        draws=draws, initial=True)
+                if not point_only:q=project_count_quantiles(q)
                 rows.append(dict(case_id=case.case_id, dataset=case.dataset, region=case.region,
                                  forecast_origin=str(case.issuance_date), reference_date=str(case.reference_date),
                                  target_date=target, horizon=h, history_length=len(z), design=case.design,
@@ -151,6 +152,12 @@ def regenerate(out):
 
 
 def run(config, experiment='all', smoke=False, output_dir=None):
+    from experiments.data.authors_synthetic import require_authors_release
+    require_authors_release()
+    if experiment == 'audit':
+        if output_dir is not None:raise ValueError('Audit uses an immutable configured root')
+        from experiments.robust.correction_experiment import run_audit
+        return run_audit(config,smoke)
     if experiment == 'correction':
         if output_dir is not None:raise ValueError('Correction studies use their immutable configured root')
         from experiments.robust.correction_experiment import run_correction

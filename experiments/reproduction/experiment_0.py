@@ -80,6 +80,8 @@ def select_examples(prediction_dir, selected_dir, origins):
 
 
 def run_early(full_run, manifest_path, data, out):
+    from experiments.data.authors_synthetic import require_authors_release
+    require_authors_release()
     """Replay figure_2.R, including its explicit retrospective UQ convention."""
     from model import forecast, WINDOW_FILTER
     from prediction import predict_origin
@@ -374,5 +376,11 @@ def main():
     print('Report:',args.output_dir/'report.md',flush=True)
 
 
-if __name__=='__main__': main()
+if __name__=='__main__':
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0,str(_Path(__file__).resolve().parents[2]))
+    from experiments.data.authors_synthetic import enforce_cli
+    enforce_cli()
+    main()
 

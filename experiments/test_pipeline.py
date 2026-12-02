@@ -18,7 +18,7 @@ class PipelineTests(unittest.TestCase):
                 (root/f'{series}.csv').write_text('target_end_date,value\n'+''.join(
                     f'{date(2020,1,4)+timedelta(weeks=i)},{1000+scale*i}\n' for i in range(28)))
             command=[sys.executable,str(Path(__file__).with_name('run_pipeline.py')),
-                '--manifest',str(manifest),'--synthetic-curves-per-family','1','--workers','1',
+                '--archive-custom-data','--manifest',str(manifest),'--synthetic-curves-per-family','1','--workers','1',
                 '--initial-points','2','--iterations','1','--bo-num-curves-range','1','2',
                 '--bo-k-range','2','3','--bo-closest-range','1','2','--bo-max-origins-per-curve','2',
                 '--start-date','2020-02-29','--max-origins','2','--output-dir',str(out)]
@@ -42,7 +42,7 @@ class PipelineTests(unittest.TestCase):
             truth.write_text('target_end_date,value\n'+''.join(
                 f'{date(2020,1,4)+timedelta(weeks=i)},{1000+100*i}\n' for i in range(28)))
             completed=subprocess.run([sys.executable,str(Path(__file__).with_name('run_pipeline.py')),
-                '--truth',str(truth),'--initial-points','2','--iterations','1',
+                '--archive-custom-data','--truth',str(truth),'--initial-points','2','--iterations','1',
                 '--synthetic-curves-per-family','1','--workers','1',
                 '--bo-num-curves-range','1','2','--bo-k-range','2','3','--bo-closest-range','1','2',
                 '--bo-max-origins-per-curve','2',

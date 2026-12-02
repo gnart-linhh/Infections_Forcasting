@@ -1,5 +1,7 @@
 # Phạm vi tái hiện sMOA bằng Python
 
+**Cập nhật nguồn dữ liệu 2026-12-03:** Các kết quả bên dưới dùng bank synthetic tự sinh bằng Python. Chưa tìm được file `sim_ts` gốc được phát hành; không phải numerical reproduction trên dữ liệu tác giả. Repo có forecast/result artifacts nhưng chúng không thay thế các đường cong gốc. Xem [audit nguồn dữ liệu](AUTHORS_DATA_REPRODUCIBILITY.md).
+
 Nguồn: [LANL/precog](https://github.com/lanl/precog/tree/main/smoa), commit
 `aba1948d228e5380d72907048236601874b53cac`. Figure 2 được đối chiếu thêm với
 commit trước publication `2018f2e` (2025-05-22). Python không gọi R hay phụ

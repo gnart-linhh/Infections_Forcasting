@@ -66,6 +66,8 @@ def prepare_context(panel_dir,manifest,out):
 
 
 def run(args):
+    from experiments.data.authors_synthetic import require_authors_release
+    require_authors_release()
     out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     lock=acquire_run_lock(out/'run.lock')
     design=protocol()
@@ -168,6 +170,11 @@ def run(args):
 
 
 if __name__=='__main__':
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0,str(_Path(__file__).resolve().parents[2]))
+    from experiments.data.authors_synthetic import enforce_cli
+    enforce_cli()
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output-dir',type=Path,default=ROOT/'outputs/experiment_2_nonconstant_v2')
     p.add_argument('--reuse-banks-from',type=Path,help='Verified existing E2 banks and N22k/N30k extensions, linked without copying')

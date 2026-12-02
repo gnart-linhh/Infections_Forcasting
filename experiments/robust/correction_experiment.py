@@ -15,7 +15,7 @@ import pandas as pd
 from sklearn.metrics import confusion_matrix
 from threadpoolctl import threadpool_limits
 
-from experiments.robust.data import resolve,array_hash,load_reference,load_real_cases,load_real_outcomes,attach_outcomes
+from experiments.robust.data import ROOT,resolve,array_hash,load_reference,load_real_cases,load_real_outcomes,attach_outcomes
 from experiments.robust.policy import FEATURES,CORRECTION_MODELS,MedianCorrection,rank_labels
 from experiments.robust.policy_experiment import prepare_records,scores,policy_tree_shap,point_quantiles
 from experiments.robust.tuning import generate_independent,synthetic_cases,eligible
@@ -102,13 +102,17 @@ def choose_correction(training,validation,synthetic,config):
                 normalized_mae=result['nmae']<base['nmae']*(1-gate['minimum_improvement']),
                 rmse=result['rmse']<=base['rmse']*(1+gate['rmse_tolerance']),
                 underprediction=result['severe_underprediction']<=base['severe_underprediction']+gate['underprediction_tolerance'])
-            rows.append(dict(training_size=cohort,training_curves=frame.region.nunique(),rho=rho,eligible=all(conditions.values()),
+            rows.append(dict(training_size=cohort,training_curves=frame.region.nunique(),rho=rho,eligible=all(conditions.values()),**{f'pass_{k}':v for k,v in conditions.items()},
                 rejection_reasons=';'.join(k for k,v in conditions.items() if not v),**result))
-    table=pd.DataFrame(rows);valid=table.loc[table.eligible]
+    table=pd.DataFrame(rows);valid=table.loc[table.eligible & table.rho.gt(0)]
     if valid.empty:
         candidate=table.query('rho==1').sort_values(['mae','training_curves']).iloc[0];rho=0.
     else:candidate=valid.sort_values(['mae','training_curves','rho']).iloc[0];rho=float(candidate.rho)
-    frozen=dict(selected_method='original_smoa' if rho==0 else 'bounded_median_blend',rho=rho,
+    table.loc[table.rho.eq(0),'eligible']=True
+    table['selected']=table.rho.eq(rho)&table.training_size.eq(candidate.training_size)
+    table['eligibility_reason']=np.where(table.rho.eq(0),'explicit no-change option; improvement gates exempt',np.where(table.eligible,'all gates passed','candidate rejected'))
+    table['option']=np.where(table.rho.eq(0),'original_smoa','median_blend')
+    frozen=dict(candidate_trained=True,selected_method='original_smoa' if rho==0 else 'bounded_median_blend',rho=rho,
         candidate_training_size=candidate.training_size,candidate_training_curves=int(candidate.training_curves),
         candidate_deployed=rho>0,primary_selection_metric='raw MAE among eligible configurations',
         acceptance_thresholds={k:gate[k] for k in ['minimum_improvement','rmse_tolerance','underprediction_tolerance']},
@@ -322,3 +326,256 @@ def run_correction(config,smoke=False):
                     target_disease_training=False,smoke=smoke,training_curves=len(synthetic['training']),check_curves=len(synthetic['check']),real_cases=len(real)))
         print('Complete correction:',out,flush=True)
     return out
+
+
+def audit_influence(predictions,out):
+    real=predictions.loc[predictions.dataset.eq('COVID19_early')]
+    base=real.loc[real.model.eq('original_smoa')].set_index(['dataset','case_id','horizon'])
+    rows=[];loo=[]
+    for model,g in real.groupby('model'):
+        g=g.set_index(['dataset','case_id','horizon']).reindex(base.index)
+        delta=abs(g.prediction-g.actual)-abs(base.prediction-base.actual)
+        region=pd.DataFrame(dict(region=base.region,delta=delta)).groupby('region').delta.agg(['sum','mean','size'])
+        total=delta.sum();n=len(delta)
+        for name,r in region.iterrows():
+            rows.append(dict(model=model,region=name,mae_delta=r['mean'],total_error_delta=r['sum'],n=int(r['size']),
+                             contribution_to_total_gain=float(r['sum']/total) if total else 0.))
+            loo.append(dict(model=model,excluded_region=name,mae_delta=(total-r['sum'])/(n-r['size'])))
+        # Influence means absolute contribution, with deterministic name tie breaks.
+        top=region.assign(magnitude=abs(region['sum'])).sort_values(['magnitude'],ascending=False,kind='stable').head(3)
+        loo.append(dict(model=model,excluded_region='TOP3:'+','.join(top.index),mae_delta=(total-top['sum'].sum())/(n-top['size'].sum())))
+    pd.DataFrame(rows).to_csv(out/'region_influence.csv',index=False)
+    pd.DataFrame(loo).to_csv(out/'leave_one_region_out.csv',index=False)
+
+
+def audit_adjustments(predictions,out):
+    rows=[]
+    data=predictions.copy();data['scale_bin']=pd.cut(data.scale,[0,10,100,1000,100000,np.inf],right=False).astype(str)
+    for dims in [['dataset'],['dataset','scale_bin'],['dataset','family'],['dataset','history_length'],['dataset','horizon'],['dataset','phase']]:
+        for key,g in data.groupby(dims+['model'],dropna=False):
+            key=key if isinstance(key,tuple) else (key,)
+            original=g.candidate_1.to_numpy();point=g.prediction.to_numpy();adjust=point-original
+            cand=g[['candidate_0','candidate_1','candidate_2']].to_numpy();lower=cand.min(axis=1);upper=cand.max(axis=1)
+            error=abs(point-g.actual.to_numpy());base_error=abs(original-g.actual.to_numpy());scale=np.maximum(g.scale.to_numpy(),1)
+            rows.append(dict(dimension='+'.join(dims),stratum='|'.join(map(str,key[:-1])),model=key[-1],
+                **scores(g,point),raw_mae_gain=float(np.mean(base_error-error)),normalized_mae_gain=float(np.mean((base_error-error)/scale)),
+                raw_error_mass=float(error.sum()),normalized_error_mass=float((error/scale).sum()),
+                mean_adjustment=float(adjust.mean()),median_adjustment=float(np.median(adjust)),positive=float(np.mean(adjust>0)),
+                negative=float(np.mean(adjust<0)),unchanged=float(np.mean(adjust==0)),lower_hit=float(np.mean(np.isclose(point,lower,rtol=0,atol=1e-8))),
+                upper_hit=float(np.mean(np.isclose(point,upper,rtol=0,atol=1e-8))),relative_absolute_adjustment=float(np.mean(abs(adjust)/scale))))
+    pd.DataFrame(rows).to_csv(out/'adjustment_diagnostics.csv',index=False)
+
+
+def audited_cache(folder,role,source_identity):
+    """Use historical point records only when their saved provenance is intact."""
+    matches=[]
+    for meta in folder.glob(role+'_point_records_*.json'):
+        saved=json.loads(meta.read_text());sig=saved['signature']
+        if sig['features']!=source_identity['source']['policy.py'] or sig['pipeline']!=source_identity['source']['pipeline.py']:continue
+        if sig['reference']!=source_identity['reference']:continue
+        path=meta.with_suffix('.pkl')
+        digest=hashlib.sha256(json.dumps(sig,sort_keys=True).encode()).hexdigest()[:16]
+        if path.stem!=f'{role}_point_records_{digest}' or file_hash(path)!=saved['sha256']:raise ValueError('Historical point cache changed')
+        matches.append(pd.read_pickle(path))
+    if len(matches)!=1:raise ValueError('Need one verified compatible historical point cache')
+    return matches[0]
+
+
+def audit_stability(frames,synthetic,config,out,smoke=False):
+    import shap
+    cfg=json.loads(json.dumps(config));rows=[];variations={};selection=[]
+    sample=frames['validation'].sample(min(200,len(frames['validation'])),random_state=42)
+    seeds=config['audit']['seeds'][:1] if smoke else config['audit']['seeds']
+    for protocol in ['estimator_seed','whole_curve_bootstrap']:
+        for seed in seeds:
+            cfg['seed']=seed;train=frames['training']
+            if protocol=='whole_curve_bootstrap':
+                rng=np.random.default_rng(seed);curve=train.groupby('region',sort=True).first().reset_index()
+                pieces=[]
+                for _,block in curve.groupby(['family','count_scale']):
+                    for name in rng.choice(block.region.to_numpy(),len(block),replace=True):pieces.append(train.loc[train.region.eq(name)])
+                train=pd.concat(pieces,ignore_index=True)
+            _,frozen,trials,fits=choose_correction(train,frames['validation'],synthetic,cfg)
+            trials['protocol']=protocol;trials['seed']=seed;selection.append(trials)
+            model=fits['large']
+            e=shap.TreeExplainer(model.model)(sample[FEATURES].to_numpy())
+            residual=float(np.max(abs(e.base_values+e.values.sum(axis=1)-model.model.predict(sample[FEATURES].to_numpy()))))
+            for feature,value in zip(FEATURES,abs(e.values).mean(axis=0)):
+                rows.append(dict(record_type='feature_importance',protocol=protocol,seed=seed,feature=feature,mean_absolute_shap=float(value),additivity_error=residual))
+            for role in ['validation','check']:
+                frame=frames[role];point=model.predict(frame);variations.setdefault((protocol,role),[]).append(point-frame.candidate_1.to_numpy())
+                for dim in ['overall','family','count_scale','history_length','horizon']:
+                    groups=[('all',frame.index.to_numpy())] if dim=='overall' else frame.groupby(dim).groups.items()
+                    for key,idx in groups:
+                        g=frame.loc[idx];v=point[frame.index.get_indexer(idx)]
+                        rows.append(dict(record_type='score',protocol=protocol,seed=seed,dataset='synthetic_'+role,dimension=dim,stratum=str(key),
+                            selected_method=frozen['selected_method'],rho=frozen['rho'],training_draws=len(train)//12,unique_training_curves=train.region.nunique(),
+                            **scores(g,v)))
+        for role in ['validation','check']:
+            stack=np.array(variations[(protocol,role)])
+            rows.append(dict(record_type='prediction_variation',protocol=protocol,dataset='synthetic_'+role,
+                mean_correction_std=float(stack.std(axis=0).mean()),max_correction_range=float(np.ptp(stack,axis=0).max()),seeds=len(seeds)))
+    pd.DataFrame(rows).to_csv(out/'synthetic_stability.csv',index=False)
+    pd.concat(selection,ignore_index=True).to_csv(out/'validation_selection.csv',index=False)
+
+
+def audit_global_xai(engine,model,synthetic,cases,predictions,config,out,smoke=False):
+    """Input-stratified diagnostic sample; never selects on forecast error."""
+    import shap
+    from scipy.stats import spearmanr
+    from experiments.robust.explain import DirectForecast,background_histories
+    context=predictions.query('dataset=="COVID19_early" and model=="original_smoa" and horizon==1')
+    selected=context.sort_values('case_id').groupby(['history_length','phase'],sort=True).head(1)
+    if smoke:selected=selected.groupby('history_length').head(1)
+    lookup={c.case_id:c for c in cases};rows=[];metadata=[];artifacts={}
+    state=np.random.get_state();np.random.seed(42)
+    for name,adapter in [('weighted_smoa',WeightedForecast()),('median_correction',model)]:
+        for ident in selected.case_id:
+            case=lookup[ident];history=case.history
+            for horizon in [1,4]:
+                wrapper=DirectForecast(engine,dict(temperature=4.,beta=0.),horizon,policy=adapter)
+                reported=predictions.loc[predictions.case_id.eq(ident)&predictions.dataset.eq('COVID19_early')&predictions.horizon.eq(horizon)].set_index('model').prediction
+                np.testing.assert_allclose(wrapper(history)[0],[reported[name],reported[name]-reported['original_smoa']],rtol=1e-12,atol=1e-8)
+                values=[];bases=[];residuals=[]
+                for seed in [42,43]:
+                    background=background_histories(synthetic,len(history),history,config['xai']['background_size'],seed)
+                    explainer=shap.KernelExplainer(wrapper,background)
+                    phi=np.asarray(explainer.shap_values(history[None,:],nsamples=config['xai']['nsamples'],l1_reg=0,silent=True))[0]
+                    base=np.asarray(explainer.expected_value);residual=float(np.max(abs(base+phi.sum(axis=0)-wrapper(history)[0])))
+                    if residual>1e-6*max(1.,abs(wrapper(history)[0]).max()):raise ValueError('SHAP additivity failed')
+                    values.append(phi);bases.append(base);residuals.append(residual)
+                key=f'{name}_{ident}_{horizon}';artifacts[key]=np.array(values);artifacts[key+'_bases']=np.array(bases)
+                for target in [0,1]:
+                    a,b=abs(values[0][:,target]),abs(values[1][:,target])
+                    correlation=float(spearmanr(a,b).statistic) if np.ptp(a) and np.ptp(b) else None
+                    metadata.append(dict(model=name,case_id=ident,T=len(history),phase=case.history.size and selected.loc[selected.case_id.eq(ident),'phase'].iloc[0],horizon=horizon,target=target,
+                        additivity_error=max(residuals),background_rank_correlation=correlation,background_mean_absolute_change=float(abs(values[0][:,target]-values[1][:,target]).mean())))
+                    for j in range(len(history)):
+                        rows.append(dict(model=name,case_id=ident,history_length=len(history),horizon=horizon,target=['forecast','contrast'][target],lag=j-len(history)+1,mean_absolute_shap=float(abs(values[0][j,target]))))
+    np.random.set_state(state)
+    frame=pd.DataFrame(rows);frame.to_csv(out/'global_shap.csv',index=False);np.savez_compressed(out/'global_shap.npz',**artifacts)
+    import matplotlib.pyplot as plt
+    fig,axes=plt.subplots(1,2,figsize=(11,4))
+    for ax,name in zip(axes,['weighted_smoa','median_correction']):
+        g=frame.loc[frame.model.eq(name)&frame.target.eq('contrast')].groupby('lag').mean_absolute_shap.mean()
+        ax.bar(g.index,g.values);ax.set(title=name,xlabel='Observed lag',ylabel='Mean |SHAP|, count units')
+    fig.tight_layout();fig.savefig(out/'global_shap.png',dpi=160);plt.close(fig)
+    atomic_json(out/'xai_metadata.json',dict(selection='First case ID per observed T/phase stratum; no actuals/errors used in sampling',
+        targets=['unblended candidate count','candidate minus original'],candidate_deployed=False,selected_zero_contrast_skipped=True,
+        historical_local_explanations=str(resolve(config['audit']['source_run'])),background_hashes=[r['sha256'] for r in synthetic['background_records']],
+        cases=metadata,limitations='Small input-stratified diagnostic sample, not population weighting; correlated weeks, hybrid histories, synthetic background dependence, approximate coalitions; noncausal'))
+
+
+def run_audit(config,smoke=False):
+    """Immutable secondary analysis: fixed point predictions, no target tuning."""
+    from experiments.forecasting.uncertainty import project_count_quantiles
+    from experiments.robust.tuning import verify_disjoint
+    from bank import load_packed
+    started=time.perf_counter();source=resolve(config['audit']['source_run'])
+    historical=json.load(open(source/'run_config.json'));folder=Path(historical['synthetic_folder'])
+    source_files={p.name:file_hash(p) for p in Path(__file__).parent.glob('*.py')}
+    identity=dict(config=config,config_sha256=hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest(),source=source_files,
+        uq_source=file_hash(ROOT/'experiments/forecasting/uncertainty.py'),
+        external_inputs=file_hash(resolve(config['evaluation']['database'])),
+        packages={n:importlib.metadata.version(n) for n in ['numpy','pandas','scipy','scikit-learn','shap']},parent=str(source),parent_predictions=file_hash(source/'predictions.csv.gz'),smoke=smoke)
+    digest=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:16]
+    out=resolve(config['output_root'])/'final_audit'/('smoke_' if smoke else 'full_')/digest
+    out.mkdir(parents=True,exist_ok=True)
+    with acquire_run_lock(out/'run.lock'),threadpool_limits(1):
+        if (out/'status.json').exists() and json.load(open(out/'status.json')).get('status')=='complete':return out
+        atomic_json(out/'run_config.json',identity);atomic_json(out/'status.json',dict(status='running'))
+        engine,hashes,provenance=load_reference(config)
+        synthetic=json.load(open(folder/'metadata.json'))
+        roles=['training','validation','check','background']
+        for role in roles:synthetic[role]=load_packed(folder/(role+'.npz'))
+        verify_disjoint(synthetic,hashes,{name:i for i,name in enumerate(roles)},synthetic['identity']['namespace'])
+        stress=load_packed(source/'stress.npz');stress_records=json.load(open(source/'stress_provenance.json'))
+        synthetic['stress']=stress;synthetic['stress_records']=stress_records
+        verify_disjoint(synthetic,hashes,{**{name:i for i,name in enumerate(roles)},'stress':9},synthetic['identity']['namespace'])
+        frames={role:audited_cache(folder,role,historical) for role in roles if role!='background'}
+        for role,frame in frames.items():
+            if set(frame.dataset)!={'synthetic_'+role}:raise ValueError('Wrong historical cache role')
+        predictions=pd.read_csv(source/'predictions.csv.gz',dtype={'case_id':str})
+        metrics=paired_metrics(predictions,models=CORRECTION_MODELS,baseline_model='original_smoa')
+        expected=[1436.100833,1427.57,1510.445773,1364.143977,1436.100833]
+        actual=metrics.query('dataset=="COVID19_early"').set_index('model')
+        np.testing.assert_allclose(actual.loc[list(CORRECTION_MODELS),'mae'],expected,atol=.01,rtol=0)
+        np.testing.assert_allclose(actual.loc[list(CORRECTION_MODELS),'rmse'],[4032.804574,4004.397734,4444.630179,3756.718,4032.804574],atol=.02,rtol=0)
+        original=predictions.query('model=="original_smoa"').prediction.to_numpy()
+        np.testing.assert_array_equal(original,predictions.query('model=="selected_forecast"').prediction.to_numpy())
+        selected=json.load(open(source/'selected_model.json'));selected.update(candidate_trained=True,candidate_selected=False,deployed_function='exact original_smoa',analysis_only=True)
+        atomic_json(out/'selected_model.json',selected)
+        real=predictions.loc[predictions.dataset.eq('COVID19_early')].copy()
+        old_uq=uncertainty_metrics(real,allow_negative=True);old_uq['version']='historical_recentered_nb'
+        negative=int((real[QCOLS]<0).sum().sum());real[QCOLS]=project_count_quantiles(real[QCOLS].to_numpy())
+        new_uq=uncertainty_metrics(real);new_uq['version']='nonnegative_projection'
+        pd.concat([old_uq,new_uq]).to_csv(out/'uncertainty_metrics.csv',index=False)
+        predictions.loc[predictions.dataset.eq('COVID19_early'),QCOLS]=real[QCOLS].to_numpy()
+        predictions.to_csv(out/'predictions.csv.gz',index=False)
+        for name,groups in [('metrics',['dataset']),('metrics_by_history_horizon',['dataset','history_length','horizon']),('metrics_by_phase',['dataset','phase'])]:
+            table=paired_metrics(predictions,groups,models=CORRECTION_MODELS,baseline_model='original_smoa')
+            normalized=predictions.assign(nmae=abs(predictions.prediction-predictions.actual)/np.maximum(predictions.scale,1)).groupby(groups+['model'],as_index=False).nmae.mean()
+            table.merge(normalized,on=groups+['model']).to_csv(out/(name+'.csv'),index=False)
+        cluster_comparisons(predictions,42,200 if smoke else config['audit']['bootstrap_draws'],baseline_model='original_smoa').to_csv(out/'paired_comparisons.csv',index=False)
+        audit_influence(predictions,out);audit_adjustments(predictions,out)
+        print('Audit point/UQ/influence tables complete:',out,flush=True)
+        audit_stability(frames,synthetic,config,out,smoke)
+        print('Audit synthetic stability complete',flush=True)
+        model=joblib.load(source/'median_model.joblib')
+        if file_hash(source/'median_model.joblib')!=selected['candidate_model_sha256']:raise ValueError('Historical model changed')
+        # Fixed model only: no fitting can access the real outcomes below.
+        cases=load_real_cases(config)
+        issued,_=prepare_records(engine,cases,config,point_only=True)
+        for name,value in [('original_smoa',issued.candidate_1.to_numpy()),('weighted_smoa',issued.weighted.to_numpy()),('median_correction',model.predict(issued))]:
+            saved=real.loc[real.model.eq(name)].set_index(['case_id','horizon']).prediction
+            computed=pd.Series(value,index=pd.MultiIndex.from_frame(issued[['case_id','horizon']])).reindex(saved.index)
+            np.testing.assert_allclose(computed,saved,rtol=1e-12,atol=1e-8)
+        audit_global_xai(engine,model,synthetic,cases,predictions,config,out,smoke)
+        if file_hash(source/'predictions.csv.gz')!=identity['parent_predictions']:raise ValueError('Historical predictions changed')
+        audit_findings(out)
+        atomic_json(out/'status.json',dict(status='complete',analysis_only=True,selected_method='original_smoa',rho=0,
+            bootstrap_draws=200 if smoke else config['audit']['bootstrap_draws'],negative_historical_quantile_cells=negative,
+            training_seeds=config['audit']['seeds'][:1] if smoke else config['audit']['seeds'],seconds=time.perf_counter()-started,
+            source_point_forecasts_unchanged=True,target_disease_training=False))
+        print('Complete final audit:',out,flush=True)
+    return out
+
+
+def audit_findings(out):
+    """Human-readable results derived solely from the saved analysis tables."""
+    metrics=pd.read_csv(out/'metrics.csv');influence=pd.read_csv(out/'region_influence.csv').query('model=="median_correction"')
+    loo=pd.read_csv(out/'leave_one_region_out.csv').query('model=="median_correction"')
+    paired=pd.read_csv(out/'paired_comparisons.csv').query('dataset=="COVID19_early" and model=="median_correction"').iloc[0]
+    stability=pd.read_csv(out/'synthetic_stability.csv');uq=pd.read_csv(out/'uncertainty_metrics.csv')
+    text=['# Final scientific audit','',
+          'The median correction is an experimental candidate. The selected forecasting function is exact original sMOA (rho=0). This is a secondary analysis of previously inspected synthetic validation/check and COVID results; no outcome is used to select a new disease-specific model.',
+          '', '| Dataset | Original MAE | Candidate MAE | Original NMAE | Candidate NMAE |','|---|---:|---:|---:|---:|']
+    for dataset,g in metrics.groupby('dataset'):
+        g=g.set_index('model');a=g.loc['original_smoa'];b=g.loc['median_correction']
+        text.append(f'| {dataset} | {a.mae:.3f} | {b.mae:.3f} | {a.nmae:.6f} | {b.nmae:.6f} |')
+    top=influence.sort_values('total_error_delta').iloc[0];sensitivity=loo.loc[loo.excluded_region.str.startswith('TOP3:')].iloc[0]
+    text += ['',f'Regions improved/worsened/tied: {(influence.mae_delta<0).sum()}/{(influence.mae_delta>0).sum()}/{(influence.mae_delta==0).sum()}. Median per-region MAE improvement: {-influence.mae_delta.median():.3f}. Largest beneficial contribution: {top.region}, {top.contribution_to_total_gain:.2%} of net gain. Largest harmful contribution: {influence.sort_values("total_error_delta").iloc[-1].region}.',
+        f'Paired COVID MAE difference (candidate minus original): {paired.mae_delta_vs_original:.3f}, bootstrap 95% interval [{paired.lower:.3f}, {paired.upper:.3f}], {int(paired.clusters)} region clusters. State clusters share epidemic shocks; this interval does not remove cross-state dependence.',
+        f'Leave-one-region-out differences range [{loo.loc[~loo.excluded_region.str.startswith("TOP3:"),"mae_delta"].min():.3f}, {loo.loc[~loo.excluded_region.str.startswith("TOP3:"),"mae_delta"].max():.3f}]. Excluding the three largest absolute contributions ({sensitivity.excluded_region}): {sensitivity.mae_delta:.3f}. These are retrospective sensitivities, never new evaluation protocols or selection criteria.',
+        '', '## Synthetic stability and normalization',
+        'All seeds are prespecified (42/43/44 in the full analysis). Estimator-only runs hold the 576 curves fixed. Whole-curve bootstrap runs resample those same curves within family/count-scale strata, retaining all 12 records per curve; repeated draws are not new independent epidemics. Validation/check curves remain disjoint from training, but were already inspected in earlier work. No seed is selected using COVID. This is sampling sensitivity, not replication on newly generated independent training populations.']
+    scores_frame=stability.query('record_type=="score" and dimension=="overall"')
+    for (protocol,dataset),g in scores_frame.groupby(['protocol','dataset']):
+        text.append(f'{protocol}, {dataset}: MAE [{g.mae.min():.3f},{g.mae.max():.3f}], NMAE [{g.nmae.min():.6f},{g.nmae.max():.6f}], RMSE [{g.rmse.min():.3f},{g.rmse.max():.3f}], fallback {g.rho.eq(0).sum()}/{len(g)}.')
+    text += ['', 'NMAE divides each absolute error by max(mean(max(observed history,1)),1), without future values. Small denominators amplify relative errors; raw MAE emphasizes large epidemics. adjustment_diagnostics.csv preserves paired scale/family/T/horizon/phase scores, raw and normalized error mass, bias, signed corrections and envelope hits. The denominator and acceptance margins are unchanged. No retrospective finding justifies overriding the failed 1% normalized-MAE gate.',
+        '', '## Explainability and probability support',
+        'Historical TreeSHAP explains normalized residuals before scale reconstruction, clipping and blending, not case-count contributions. The synthetic-stability table measures its feature-importance variation; near-zero horizon importance is a diagnostic of this fitted function, not proof of a bug. The new input-stratified Kernel SHAP sample selects the first case ID per T/phase cell without forecasting errors, includes T=6/8/11 and h=1/4, verifies saved forecast equality and additivity, and compares two independent synthetic background subsets. Historical best/worst cases remain local case studies in the parent run. No rho=0 contrast plot is generated.']
+    meta=json.load(open(out/'xai_metadata.json'));correlations=[c['background_rank_correlation'] for c in meta['cases'] if c['background_rank_correlation'] is not None]
+    text.append(f'Maximum direct additivity error: {max(c["additivity_error"] for c in meta["cases"]):.3g}. Background rank correlations range [{min(correlations):.3f},{max(correlations):.3f}]. Accurate reconstruction does not imply stable feature ranking. Small stratified samples, correlated inputs, hybrid histories, approximate coalitions and background choices limit noncausal interpretation.')
+    for _,r in uq.query('model in ["original_smoa","median_correction"]').iterrows():
+        text.append(f'{r.model}, {r.version}: WIS {r.wis:.6f}, coverage95 {r.coverage_95:.6f}, width95 {r.width_95:.6f}.')
+    text += ['Legacy NB simulation uses mean=point+1 with frozen initial size, then shifts simulated quantiles to the point median. That shift can create negative lower quantiles. The new nonnegative projection is the quantile function of max(0,X), preserving monotonicity and a nonnegative median. It repairs mathematical support, not calibration; no target-outcome size fit is performed. Original scores remain separately labelled and unchanged in the historical directory.',
+        '', '## Research readiness',
+        'Implementation checks and fixed candidate raw-error gains support further study, not deployment of a validated winner. The fallback is justified by the preserved synthetic selection protocol. COVID evidence remains exploratory and influence-sensitive; a confidence interval containing zero is inconclusive. Valid count support does not establish calibrated intervals. Generalization to another disease remains untested.']
+    (out/'findings.md').write_text('\n'.join(text)+'\n')
+    import matplotlib.pyplot as plt
+    ordered=influence.sort_values('total_error_delta');fig,ax=plt.subplots(figsize=(11,4))
+    ax.bar(range(len(ordered)),ordered.total_error_delta,color=np.where(ordered.total_error_delta<0,'steelblue','coral'))
+    ax.set_xticks(range(len(ordered)),ordered.region,rotation=90,fontsize=6)
+    ax.set(ylabel='Total absolute-error difference',title='Median candidate minus original; retrospective region contributions')
+    fig.tight_layout();fig.savefig(out/'region_influence.png',dpi=160);plt.close(fig)

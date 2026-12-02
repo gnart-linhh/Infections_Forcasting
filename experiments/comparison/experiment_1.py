@@ -933,6 +933,8 @@ def analyze(out):
 
 
 def run(args):
+    from experiments.data.authors_synthetic import require_authors_release
+    require_authors_release()
     start=time.perf_counter();out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     lock=acquire_run_lock(out/'run.lock')
     prior=json.loads((out/'progress.json').read_text()) if (out/'progress.json').exists() else {}
@@ -978,6 +980,11 @@ def run(args):
 
 
 if __name__=='__main__':
+    import sys as _sys
+    from pathlib import Path as _Path
+    _sys.path.insert(0,str(_Path(__file__).resolve().parents[2]))
+    from experiments.data.authors_synthetic import enforce_cli
+    enforce_cli()
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir',type=Path,default=ROOT/'outputs/experiment_1_nonconstant_v2')
     parser.add_argument('--e2-dir',type=Path,default=ROOT/'outputs/experiment_2')
